@@ -1,0 +1,126 @@
+"""Huấn luyện CNN nhận diện biểu cảm trên FER-2013 bằng Adam.
+
+Chạy:  python train.py   (sửa các hằng số cấu hình bên dưới nếu cần)
+
+"""
+
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+
+from data import get_loaders , CLASSES
+from model import EmotionCNN
+
+# ---------------- Cấu hình ----------------
+DATA_PATH = "../data/raw/fer2013" \
+""  # hoặc thư mục chứa train/ và test/, ví dụ "../data"
+OUT_DIR = Path("../outputs")       # nơi lưu model tốt nhất và đồ thị
+EPOCHS = 60
+BATCH_SIZE = 64
+LEARNING_RATE = 0.001
+
+
+def evaluate(model, loader, criterion, device):
+    """Tính loss và độ chính xác trung bình trên một tập dữ liệu (không cập nhật trọng số)."""
+    model.eval()
+    total_loss, correct, total = 0.0, 0, 0
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            out = model(x)
+            total_loss += criterion(out, y).item() * len(y)
+            correct += (out.argmax(dim=1) == y).sum().item()
+            total += len(y)
+    return total_loss / total, correct / total
+
+
+def plot_history(history, path):
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+    ax[0].plot(history["train_loss"], label="train")
+    ax[0].plot(history["val_loss"], label="val")
+    ax[0].set_title("Loss")
+    ax[1].plot(history["train_acc"], label="train")
+    ax[1].plot(history["val_acc"], label="val")
+    ax[1].set_title("Accuracy")
+    for a in ax:
+        a.set_xlabel("epoch")
+        a.legend()
+        a.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+
+
+def main():
+    OUT_DIR.mkdir(exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Thiết bị:", device)
+
+    loaders = get_loaders(DATA_PATH, BATCH_SIZE)
+    model = EmotionCNN().to(device)
+    #criterion = nn.CrossEntropyLoss()                                # hàm mất mát
+        # Đếm số ảnh mỗi lớp trong tập train để bù cho lớp ít ảnh (như disgust)
+    train_labels = loaders["train"].dataset.tensors[1]
+    counts = torch.bincount(train_labels, minlength=len(CLASSES)).float().clamp(min=1)
+    print("Số ảnh train mỗi lớp:", dict(zip(CLASSES, counts.int().tolist())))
+
+    class_weights = (counts.sum() / counts) ** 0.5      # lớp càng ít ảnh -> trọng số càng lớn
+    class_weights = class_weights / class_weights.mean()  # chuẩn hóa để trung bình = 1
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)  # bộ tối ưu Adam
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=15, gamma=0.5) # giảm LR 1/2 sau mỗi 15 epoch
+
+    history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
+    best_val_acc = 0.0
+
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        total_loss, correct, total = 0.0, 0, 0
+
+        for x, y in loaders["train"]:
+            x, y = x.to(device), y.to(device)
+
+            # Tăng cường dữ liệu đơn giản: lật ngang ngẫu nhiên một nửa số ảnh
+            flip = torch.rand(len(x), device=device) < 0.5
+            x = torch.where(flip.view(-1, 1, 1, 1), torch.flip(x, dims=[3]), x)
+
+            out = model(x)              # 1. Lan truyền thuận: ảnh -> dự đoán
+            loss = criterion(out, y)    # 2. Tính loss (cross-entropy) giữa dự đoán và nhãn thật
+            optimizer.zero_grad()       # 3. Xóa gradient của lần trước
+            loss.backward()             # 4. Lan truyền ngược: tính gradient dLoss/dW cho mọi trọng số
+            optimizer.step()            # 5. Adam dùng gradient để cập nhật trọng số
+
+            total_loss += loss.item() * len(y)
+            correct += (out.argmax(dim=1) == y).sum().item()
+            total += len(y)
+
+        train_loss, train_acc = total_loss / total, correct / total
+        val_loss, val_acc = evaluate(model, loaders["val"], criterion, device)
+        scheduler.step() # giảm LR nếu cần
+
+        history["train_loss"].append(train_loss)
+        history["train_acc"].append(train_acc)
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(val_acc)
+
+        note = ""
+        if val_acc > best_val_acc:  # lưu lại mô hình tốt nhất trên tập validation
+            best_val_acc = val_acc
+            torch.save(model.state_dict(), OUT_DIR / "best_model.pt")
+            note = "  <- tốt nhất"
+        print(f"Epoch {epoch:2d}/{EPOCHS} | train loss {train_loss:.3f} acc {train_acc:.3f} "
+              f"| val loss {val_loss:.3f} acc {val_acc:.3f}{note}")
+
+    # Đánh giá lần cuối trên tập test bằng mô hình tốt nhất
+    model.load_state_dict(torch.load(OUT_DIR / "best_model.pt", map_location=device))
+    _, test_acc = evaluate(model, loaders["test"], criterion, device)
+    print(f"\nĐộ chính xác trên tập test: {test_acc:.3f}")
+
+    plot_history(history, OUT_DIR / "training_curves.png")
+    print("Đã lưu best_model.pt và training_curves.png trong", OUT_DIR)
+
+
+if __name__ == "__main__":
+    main()
+
